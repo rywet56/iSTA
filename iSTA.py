@@ -4,6 +4,8 @@ from dash.exceptions import PreventUpdate
 from collections import Counter
 import json
 import re
+import base64
+import io
 import plotly.graph_objects as go
 import numpy as np
 import pandas as pd
@@ -15,6 +17,8 @@ import h5py
 import os
 from copy import deepcopy as dc
 import matplotlib.pyplot as plt
+from matplotlib.colors import to_rgba
+from scipy.ndimage import binary_dilation
 import time  # for hover brush throttle
 
 # --- Button style helpers ---
@@ -250,7 +254,8 @@ def sync_registry_from_data():
                     spec["values"].append(value)
 
 # ---------- Two synchronized views ----------
-# Each view is a plain figure dict with one trace per cell (trace index == track_id).
+# Each view is a plain figure dict with a single trace holding all cells (point index == track_id).
+# One trace keeps Plotly fast: with one trace per cell every update redrew thousands of traces.
 # Selection lives in state_dic_temp, so both views paint selected cells the same way.
 def point_style(track_id, layer_key):
     """Size comes from the slider; color from the label's box, golden while selected."""
@@ -275,6 +280,8 @@ def build_base_layout():
         hovermode="closest",
         clickmode="event",
         showlegend=False,
+        # an image trace (Cells view) would otherwise flip the y axis
+        yaxis_autorange=True,
         images=[dict(
             source=Image.fromarray(cell_wall_image),
             xref="x", yref="y",
@@ -284,36 +291,162 @@ def build_base_layout():
             sizex=cell_wall_image.shape[1], sizey=cell_wall_image.shape[0],
         )],
     ).to_plotly_json()
+    build_cell_lookup()
 
 def current_dragmode():
     return 'lasso' if selection_mode == "lasso" else 'zoom'
 
-def view_figure(layer_key):
-    xs = df["x"].to_numpy(float)
-    ys = df["y"].to_numpy(float)
-    traces = []
+# ---------- Cells view: the segmentation mask colored like the points ----------
+# The mask is drawn as an image trace on top of the (invisible) point trace, so lasso still
+# selects through the points while clicks and hovers inside a cell are mapped to it by pixel.
+display_mode = "cells"  # "cells" or "points", switched in the View A header
+cell_lookup = None       # set by build_cell_lookup()
+CELL_ALPHA = {"selected": 1.0, "annotated": 0.75, "plain": 0.35}
+cell_border = 2  # black outline width in pixels, set by the cell border slider (0 = none)
+rgba_cache = {}
+
+def build_cell_lookup():
+    """Per pixel the track_id of the cell drawn there (-1: background), plus the outline pixels."""
+    global cell_lookup
+    cell_lookup = None
+    if cell_segm_image is None or "cell_ID_mask" not in df.columns:
+        return
+    mask = np.asarray(cell_segm_image)
+    if mask.ndim != 2:
+        return
+    ids = df["cell_ID_mask"].to_numpy(int)
+    track_of_id = np.full(int(max(mask.max(), ids.max())) + 1, -1, dtype=np.int32)
+    keep = ids > 0  # 0 = background (also the corner anchor points)
+    track_of_id[ids[keep]] = np.arange(df.shape[0], dtype=np.int32)[keep]
+    # Outlines are drawn on cell pixels only. Width 1: between two cells only one of them gets
+    # the line (it would otherwise be 2 pixels wide), towards the background always the cell.
+    # Width 2: both cells. Width 3: grown by one more pixel.
+    cell = mask > 0
+    diff_x = mask[:, 1:] != mask[:, :-1]
+    diff_y = mask[1:, :] != mask[:-1, :]
+    one_side = np.zeros(mask.shape, bool)
+    one_side[:, 1:] |= diff_x
+    one_side[1:, :] |= diff_y
+    one_side[:, :-1] |= diff_x & ~cell[:, 1:]
+    one_side[:-1, :] |= diff_y & ~cell[1:, :]
+    both_sides = one_side.copy()
+    both_sides[:, :-1] |= diff_x
+    both_sides[:-1, :] |= diff_y
+    borders = {0: np.zeros(mask.shape, bool), 1: one_side & cell, 2: both_sides & cell,
+               3: binary_dilation(both_sides) & cell}
+    cell_lookup = {"pixels": track_of_id[mask], "borders": borders,
+                   "x0": float(df["x"].min()), "y0": float(df["y"].max()), "rev": view_rev}
+
+def cells_active():
+    return display_mode == "cells" and cell_lookup is not None
+
+def track_at(x, y):
+    """track_id of the cell under data coordinates (x, y), or None."""
+    if cell_lookup is None or x is None or y is None:
+        return None
+    pixels = cell_lookup["pixels"]
+    r = int(np.floor(cell_lookup["y0"] - float(y)))
+    c = int(np.floor(float(x) - cell_lookup["x0"]))
+    if 0 <= r < pixels.shape[0] and 0 <= c < pixels.shape[1] and pixels[r, c] >= 0:
+        return int(pixels[r, c])
+    return None
+
+def event_track(point):
+    """track_id for a clicked/hovered point of either the point trace or the cells image."""
+    if point.get("curveNumber", 0) == 0 and isinstance(point.get("pointIndex"), int):
+        return point["pointIndex"]
+    return track_at(point.get("x"), point.get("y"))
+
+def rgba(col):
+    if col not in rgba_cache:
+        try:
+            rgba_cache[col] = to_rgba(col)
+        except ValueError:
+            rgba_cache[col] = to_rgba("gray")
+    return rgba_cache[col]
+
+def cells_image(layer_key):
+    """PNG data URI of the mask, each cell in its point color."""
+    entries = state_dic.get(layer_key, state_dic["empty_anno_layer"])
+    lut = np.zeros((df.shape[0] + 1, 4), dtype=np.uint8)  # last row: transparent background
     for track_id in range(df.shape[0]):
-        col, size, text, label_col = point_style(track_id, layer_key)
-        traces.append({
-            "type": "scatter", "mode": "markers",
-            "x": [xs[track_id]], "y": [ys[track_id]],
-            "marker": {"color": col, "size": size},
-            # no Plotly tooltip: the label is shown in the field above each view
-            "hovertext": text, "customdata": [label_col], "hoverinfo": "none",
-            "showlegend": False,
-            # disable Plotly auto-dimming
-            "selected": {"marker": {"opacity": 1.0}},
-            "unselected": {"marker": {"opacity": 1.0}},
-        })
-    return {"data": traces, "layout": dict(base_layout, dragmode=current_dragmode())}
+        col = point_style(track_id, layer_key)[0]
+        if state_dic_temp[track_id]["selected"]:
+            alpha = CELL_ALPHA["selected"]
+        elif entries[track_id]["annotated"]:
+            alpha = CELL_ALPHA["annotated"]
+        else:
+            alpha = CELL_ALPHA["plain"]
+        r, g, b, _ = rgba(col)
+        lut[track_id] = (round(r * 255), round(g * 255), round(b * 255), round(alpha * 255))
+    img = lut[cell_lookup["pixels"]]  # -1 picks the transparent last row
+    img[cell_lookup["borders"][cell_border]] = (0, 0, 0, 255)
+    buf = io.BytesIO()
+    # flipped: the image trace puts row 0 at the bottom (see cells_trace)
+    Image.fromarray(np.ascontiguousarray(img[::-1]), "RGBA").save(buf, format="PNG", compress_level=1)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+def cells_trace(layer_key):
+    h = cell_lookup["pixels"].shape[0]
+    return {
+        "type": "image", "source": cells_image(layer_key),
+        # pixel centres line up with the cell wall image in the layout
+        "x0": cell_lookup["x0"] + 0.5, "dx": 1,  # row 0 of the flipped image is the bottom row
+        "y0": cell_lookup["y0"] - h + 0.5, "dy": 1,
+        "hoverinfo": "none",
+    }
+
+def view_styles(layer_key):
+    cols, sizes, texts, label_cols = zip(*(point_style(t, layer_key) for t in range(df.shape[0])))
+    return {"marker": {"color": list(cols), "size": list(sizes)},
+            "hovertext": list(texts), "customdata": list(label_cols)}
+
+def view_figure(layer_key, zoom=None):
+    cells = cells_active()
+    # in the Cells view the points stay as an invisible layer for lasso selection
+    opacity = 0.0 if cells else 1.0
+    trace = {
+        "type": "scatter", "mode": "markers",
+        "x": df["x"].to_numpy(float).tolist(), "y": df["y"].to_numpy(float).tolist(),
+        # no Plotly tooltip: the label is shown in the field above each view
+        "hoverinfo": "none",
+        "showlegend": False,
+        # disable Plotly auto-dimming
+        "selected": {"marker": {"opacity": opacity}},
+        "unselected": {"marker": {"opacity": opacity}},
+        **view_styles(layer_key),
+    }
+    trace["marker"]["opacity"] = opacity
+    layout = dict(base_layout, dragmode=current_dragmode())
+    if zoom:
+        layout["xaxis"] = dict(layout["xaxis"], range=zoom[0], autorange=False)
+        layout["yaxis"] = dict(layout["yaxis"], range=zoom[1], autorange=False)
+    if not cells:
+        return {"data": [trace], "layout": layout}
+    # lets the hover script map a pixel to its cell
+    h, w = cell_lookup["pixels"].shape
+    layout["meta"] = {"ista_cells": {"rev": cell_lookup["rev"], "w": w, "h": h,
+                                     "x0": cell_lookup["x0"], "y0": cell_lookup["y0"]}}
+    return {"data": [trace, cells_trace(layer_key)], "layout": layout}
 
 def patch_view(layer_key, track_ids, dragmode=None):
+    """Repaint the given cells. Small updates touch single entries, large ones resend the style arrays."""
     patch = Patch()
-    for track_id in track_ids:
-        col, size, text, label_col = point_style(track_id, layer_key)
-        patch["data"][track_id]["marker"] = {"color": col, "size": size}
-        patch["data"][track_id]["hovertext"] = text
-        patch["data"][track_id]["customdata"] = [label_col]
+    if len(track_ids) > 200:
+        styles = view_styles(layer_key)
+        if cells_active():
+            styles["marker"]["opacity"] = 0.0
+        for key, value in styles.items():
+            patch["data"][0][key] = value
+    else:
+        for track_id in track_ids:
+            col, size, text, label_col = point_style(track_id, layer_key)
+            patch["data"][0]["marker"]["color"][track_id] = col
+            patch["data"][0]["marker"]["size"][track_id] = size
+            patch["data"][0]["hovertext"][track_id] = text
+            patch["data"][0]["customdata"][track_id] = label_col
+    if cells_active() and track_ids:
+        patch["data"][1]["source"] = cells_image(layer_key)
     if dragmode:
         patch["layout"]["dragmode"] = dragmode
     return patch
@@ -429,7 +562,7 @@ def correct_openst(path):
     return adata_new
 
 def highlight_point(click_data, track_ids_highlighted, highlight_size, color_val, state_dic_temp):
-    track_id = click_data["points"][0]["curveNumber"]
+    track_id = click_data["points"][0]["pointIndex"]
     state_dic_temp[track_id]["visible"] = True
     state_dic_temp[track_id]["selected"] = True
     state_dic_temp[track_id]["col"] = color_val
@@ -656,14 +789,14 @@ def highlight_point_with_neighbors(hover_or_click_data, track_ids_highlighted,
 
     # neighbors (optional)
     if brush_radius_px and brush_radius_px > 0 and len(df) > 0:
-        track_id = hover_or_click_data["points"][0]["curveNumber"]
+        track_id = hover_or_click_data["points"][0]["pointIndex"]
         X = df["x"].to_numpy(float); Y = df["y"].to_numpy(float)
         cx, cy = float(X[track_id]), float(Y[track_id])
         R2 = float(brush_radius_px)**2
         d2 = (X - cx)**2 + (Y - cy)**2
         neigh_ids = np.where(d2 <= R2)[0].tolist()
         for nid in neigh_ids:
-            fake_click = {"points": [{"curveNumber": int(nid)}]}
+            fake_click = {"points": [{"pointIndex": int(nid)}]}
             touched.append(highlight_point(fake_click, track_ids_highlighted, highlight_size, color_val, state_dic_temp))
     return touched
 
@@ -679,8 +812,10 @@ def highlight_points_from_selectedData(selectedData, track_ids_highlighted,
     centers = []
     touched = []
     for p in selectedData["points"]:
-        centers.append(p["curveNumber"])
-        fake_click = {"points": [{"curveNumber": p["curveNumber"]}]}
+        if p.get("curveNumber", 0) != 0 or not isinstance(p.get("pointIndex"), int):
+            continue
+        centers.append(p["pointIndex"])
+        fake_click = {"points": [{"pointIndex": p["pointIndex"]}]}
         touched.append(highlight_point(fake_click, track_ids_highlighted, highlight_size, color_val, state_dic_temp))
 
     if brush_radius_px and brush_radius_px > 0 and len(df) > 0:
@@ -691,7 +826,7 @@ def highlight_points_from_selectedData(selectedData, track_ids_highlighted,
             d2 = (X - cx)**2 + (Y - cy)**2
             neigh_ids = np.where(d2 <= R2)[0].tolist()
             for nid in neigh_ids:
-                fake_click = {"points": [{"curveNumber": int(nid)}]}
+                fake_click = {"points": [{"pointIndex": int(nid)}]}
                 touched.append(highlight_point(fake_click, track_ids_highlighted, highlight_size, color_val, state_dic_temp))
     return touched
 
@@ -824,10 +959,12 @@ app.index_string = """
                 });
             }
             function istaPoint(gd, idx) {
-                var traces = gd.querySelectorAll(".scatterlayer .trace");
-                for (var i = 0; i < traces.length; i++) {
-                    var d = traces[i].__data__;
-                    if (d && d[0] && d[0].trace && d[0].trace.index === idx) return traces[i].querySelector("path.point");
+                var pts = gd.querySelectorAll(".scatterlayer path.point");
+                // points are drawn in data order, so try the direct position first
+                var p = pts[idx];
+                if (p && p.__data__ && p.__data__.i === idx) return p;
+                for (var i = 0; i < pts.length; i++) {
+                    if (pts[i].__data__ && pts[i].__data__.i === idx) return pts[i];
                 }
                 return null;
             }
@@ -835,9 +972,9 @@ app.index_string = """
                 var el = document.getElementById("hover_" + view);
                 if (!el) return;
                 el.textContent = "";
-                var tr = (idx !== null && gd && gd.data) ? gd.data[idx] : null;
+                var tr = (idx !== null && gd && gd.data) ? gd.data[0] : null;
                 if (!tr) return;
-                var col = tr.customdata && tr.customdata[0];
+                var col = tr.customdata && tr.customdata[idx];
                 if (col) {
                     var dot = document.createElement("span");
                     dot.className = "ista-dot";
@@ -845,8 +982,67 @@ app.index_string = """
                     el.appendChild(dot);
                 }
                 var txt = document.createElement("span");
-                txt.textContent = tr.hovertext || "—";
+                txt.textContent = (tr.hovertext && tr.hovertext[idx]) || "—";
                 el.appendChild(txt);
+            }
+            // Cells view: the hovered cell is drawn again on a canvas over the plot,
+            // twice as big around its centre point, with a black outline.
+            var istaCellPixels = {idx: null, rev: null, list: null};
+            function istaPixelsOf(idx, m) {
+                if (istaCellPixels.idx !== idx || istaCellPixels.rev !== m.rev) {
+                    var list = [], px = istaLookup.pixels;
+                    for (var k = 0; k < px.length; k++) if (px[k] === idx) list.push(k);
+                    istaCellPixels = {idx: idx, rev: m.rev, list: list};
+                }
+                return istaCellPixels.list;
+            }
+            function istaCanvas(gd) {
+                var holder = gd.querySelector(".svg-container");
+                if (!holder) return null;
+                var cv = holder.querySelector("canvas.ista-cell-hover");
+                if (!cv) {
+                    cv = document.createElement("canvas");
+                    cv.className = "ista-cell-hover";
+                    cv.style.position = "absolute";
+                    cv.style.pointerEvents = "none";
+                    holder.appendChild(cv);
+                }
+                return cv;
+            }
+            function istaClearCell(gd) {
+                var cv = gd && gd.querySelector("canvas.ista-cell-hover");
+                if (cv) cv.getContext("2d").clearRect(0, 0, cv.width, cv.height);
+            }
+            function istaDrawCell(gd, idx) {
+                var m = gd.layout && gd.layout.meta && gd.layout.meta.ista_cells;
+                var fl = gd._fullLayout, tr = gd.data && gd.data[0];
+                if (!m || !fl || !tr || !istaLookupReady(m)) return false;
+                var list = istaPixelsOf(idx, m);
+                var cv = istaCanvas(gd);
+                if (!cv || !list.length) return false;
+                // the axes, not fl._size: with the image's fixed aspect ratio the plot area is shrunk
+                var xa = fl.xaxis, ya = fl.yaxis, dpr = window.devicePixelRatio || 1;
+                var s = {l: xa._offset, t: ya._offset, w: xa._length, h: ya._length};
+                cv.style.left = s.l + "px"; cv.style.top = s.t + "px";
+                cv.style.width = s.w + "px"; cv.style.height = s.h + "px";
+                cv.width = Math.round(s.w * dpr); cv.height = Math.round(s.h * dpr);
+                var ctx = cv.getContext("2d");
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                var cx = tr.x[idx], cy = tr.y[idx], scale = 2, pad = 1;  // pad: outline width in data pixels
+                function rect(k, grow) {
+                    // pixel k covers x0+c .. x0+c+1 and y0-r-1 .. y0-r; grown, then scaled around (cx, cy)
+                    var r = Math.floor(k / m.w), c = k - r * m.w;
+                    var xl = cx + scale * (m.x0 + c - grow - cx), xr = cx + scale * (m.x0 + c + 1 + grow - cx);
+                    var yt = cy + scale * (m.y0 - r + grow - cy), yb = cy + scale * (m.y0 - r - 1 - grow - cy);
+                    var px = xa.l2p(xl), py = ya.l2p(yt);
+                    ctx.fillRect(px - 0.3, py - 0.3, xa.l2p(xr) - px + 0.6, ya.l2p(yb) - py + 0.6);
+                }
+                ctx.clearRect(0, 0, s.w, s.h);
+                ctx.fillStyle = "#000";
+                list.forEach(function (k) { rect(k, pad); });
+                ctx.fillStyle = (tr.marker && tr.marker.color && tr.marker.color[idx]) || "#999";
+                list.forEach(function (k) { rect(k, 0); });
+                return true;
             }
             function istaUnhover() {
                 istaGraphs().forEach(function (gd, i) {
@@ -857,6 +1053,7 @@ app.index_string = """
                             delete p.dataset.istaT;
                         }
                     }
+                    istaClearCell(gd);
                     istaShowLabel(["a", "b"][i], gd, null);
                 });
                 istaHovered = null;
@@ -867,13 +1064,57 @@ app.index_string = """
                 istaHovered = idx;
                 istaGraphs().forEach(function (gd, i) {
                     if (!gd) return;
-                    var p = istaPoint(gd, idx);
-                    if (p) {
-                        var t = p.getAttribute("transform") || "";
-                        p.dataset.istaT = t;
-                        p.setAttribute("transform", t + " scale(3)");
+                    if (!istaDrawCell(gd, idx)) {
+                        var p = istaPoint(gd, idx);
+                        if (p) {
+                            var t = p.getAttribute("transform") || "";
+                            p.dataset.istaT = t;
+                            p.setAttribute("transform", t + " scale(3)");
+                        }
                     }
                     istaShowLabel(["a", "b"][i], gd, idx);
+                });
+            }
+            // Cells view: per-pixel track_ids, fetched once per plot (see /ista/cell_lookup)
+            var istaLookup = {rev: null, pixels: null, loading: false};
+            function istaLookupReady(m) {
+                if (istaLookup.rev === m.rev) return true;
+                if (!istaLookup.loading) {
+                    istaLookup.loading = true;
+                    fetch("/ista/cell_lookup").then(function (r) { return r.arrayBuffer(); }).then(function (buf) {
+                        istaLookup = {rev: m.rev, pixels: new Int32Array(buf), loading: false};
+                    }).catch(function () { istaLookup.loading = false; });
+                }
+                return false;
+            }
+            function istaCellAt(gd, p) {
+                var m = gd.layout && gd.layout.meta && gd.layout.meta.ista_cells;
+                if (!m || !istaLookupReady(m)) return null;
+                var r = Math.floor(m.y0 - p.y), c = Math.floor(p.x - m.x0);
+                if (r < 0 || r >= m.h || c < 0 || c >= m.w) return null;
+                var idx = istaLookup.pixels[r * m.w + c];
+                return idx >= 0 ? idx : null;
+            }
+            // Zoom/pan in one view is applied to the other; double-click resets both.
+            var istaSyncing = false;
+            function istaSyncZoom(src, ev) {
+                if (istaSyncing || !ev) return;
+                var keys = Object.keys(ev).filter(function (k) { return /^[xy]axis\\./.test(k); });
+                if (!keys.length) return;
+                var update;
+                if (keys.some(function (k) { return /autorange$/.test(k); })) {
+                    update = {"xaxis.autorange": true, "yaxis.autorange": true};
+                } else {
+                    var fl = src._fullLayout;
+                    update = {"xaxis.range": fl.xaxis.range.slice(), "yaxis.range": fl.yaxis.range.slice()};
+                }
+                istaGraphs().forEach(function (gd) {
+                    if (!gd || gd === src || !gd._fullLayout) return;
+                    istaSyncing = true;
+                    try {
+                        Promise.resolve(Plotly.relayout(gd, update)).then(function () { istaSyncing = false; },
+                                                                  function () { istaSyncing = false; });
+                    } catch (e) { istaSyncing = false; }
                 });
             }
             setInterval(function () {
@@ -882,8 +1123,12 @@ app.index_string = """
                         gd._istaHover = true;
                         gd.on("plotly_hover", function (ev) {
                             var p = ev.points && ev.points[0];
-                            if (p) istaHover(p.curveNumber);
+                            if (!p) return;
+                            if (p.curveNumber === 0) { istaHover(p.pointIndex); return; }
+                            var idx = istaCellAt(gd, p);
+                            if (idx === null) istaUnhover(); else istaHover(idx);
                         });
+                        gd.on("plotly_relayout", function (ev) { istaUnhover(); istaSyncZoom(gd, ev); });
                         gd.on("plotly_unhover", istaUnhover);
                     }
                 });
@@ -955,6 +1200,8 @@ def view_panel(view, layer_key):
         html.Div(id=f"hover_{view}", className="ista-hover"),
     ]
     if view == "a":
+        head.append(html.Button("Show points", id="toggle_display", n_clicks=0, className="ista-tool-btn",
+                                title="Switch both views between points and segmented cells"))
         head.append(html.Button("Hide B ›", id="toggle_view_b", n_clicks=0, className="ista-tool-btn",
                                 title="Collapse or expand View B"))
     return html.Div([
@@ -983,6 +1230,10 @@ app.layout = html.Div([
         html.Span(f"Point size {point_size}", id="point_size_label", className="ista-tool-label"),
         # selected cells are drawn SELECTED_SIZE_FACTOR times bigger
         html.Div(dcc.Slider(id='point_size', min=1, max=30, step=1, value=point_size, marks=None),
+                 className="ista-tool-slider"),
+        html.Span(f"Cell border {cell_border}", id="cell_border_label", className="ista-tool-label"),
+        # outline width in the Cells view
+        html.Div(dcc.Slider(id='cell_border', min=0, max=3, step=1, value=cell_border, marks=None),
                  className="ista-tool-slider"),
         html.Span(id="selection_info", className="ista-sel-info"),
     ], id="anno_toolbar", className="ista-toolbar", style=PANEL_HIDE),
@@ -1081,6 +1332,8 @@ app.layout = html.Div([
         ], style={"flex": "1 1 auto", "minWidth": "0"}),
     ], id="main_row", style=MAIN_STACK),
     dcc.Store(id="selection_mode"),
+    dcc.Store(id="brush_hover"),
+    dcc.Store(id="display_mode", data={"mode": "cells"}),
     dcc.Store(id="active_label"),
     dcc.Store(id="armed_remove"),
     dcc.Store(id="data_rev"),
@@ -1195,18 +1448,18 @@ def plot_loaded_data(_n_clicks, view_a, view_b):
     Output("selection_info", "children"),
     Input("graph_a", "clickData"),
     Input("graph_a", "selectedData"),
-    Input("graph_a", "hoverData"),
     Input("graph_b", "clickData"),
     Input("graph_b", "selectedData"),
-    Input("graph_b", "hoverData"),
     Input("view_a", "value"),
     Input("view_b", "value"),
     Input("data_rev", "data"),
     Input("point_size", "value"),
+    Input("cell_border", "value"),
     Input("remove_highlight", "n_clicks"),
     Input("cut_data_button", "n_clicks"),
     Input("rotate", "n_clicks"),
     Input("selection_mode", "data"),
+    Input("display_mode", "data"),
     State("brush_radius_px", "value"),
     State("x_min", "value"),
     State("x_max", "value"),
@@ -1215,12 +1468,12 @@ def plot_loaded_data(_n_clicks, view_a, view_b):
     State("drop-down_rotation", "value"),
     prevent_initial_call=True
 )
-def update_plot(click_a, selected_a, hover_a, click_b, selected_b, hover_b,
+def update_plot(click_a, selected_a, click_b, selected_b,
                 view_a, view_b, data_rev,
-                slider_size,
+                slider_size, border_width,
                 rem_highlight,
                 redraw_signal, rotate_signal,
-                mode, brush_radius_px,
+                mode, shown, brush_radius_px,
                 xmin, xmax, ymin, ymax, rotation_angle
                 ):
     triggered_id = ctx.triggered_id
@@ -1234,18 +1487,22 @@ def update_plot(click_a, selected_a, hover_a, click_b, selected_b, hover_b,
     global track_ids_highlighted
     global state_dic_temp
     global selection_mode
-    global last_hover_ts
     global views_ready
     global point_size
+    global display_mode
+    global cell_border
 
     if triggered_id == "selection_mode":
         selection_mode = mode
+    if triggered_id == "display_mode":
+        display_mode = shown["mode"]
     if df is None:
         raise PreventUpdate
 
     views = {"a": view_a, "b": view_b}
     touched = []      # cells to repaint in both views
     rebuild = ()      # views to redraw from scratch
+    zoom = None       # (x range, y range) the redrawn views start with
     dragmode = None
 
     if triggered_id == "selection_mode":
@@ -1256,28 +1513,21 @@ def update_plot(click_a, selected_a, hover_a, click_b, selected_b, hover_b,
         if not selection_mode:
             raise PreventUpdate
         events = {
-            "graph_a": {"clickData": click_a, "selectedData": selected_a, "hoverData": hover_a},
-            "graph_b": {"clickData": click_b, "selectedData": selected_b, "hoverData": hover_b},
+            "graph_a": {"clickData": click_a, "selectedData": selected_a},
+            "graph_b": {"clickData": click_b, "selectedData": selected_b},
         }[triggered_id]
         data = events.get(prop)
-        if selection_mode == "brush" and prop == "hoverData" and data:
-            now = time.time()
-            if (now - last_hover_ts) < HOVER_THROTTLE_SEC:
-                raise PreventUpdate
-            last_hover_ts = now
-            touched = highlight_point_with_neighbors(
-                data, track_ids_highlighted,
-                point_size * SELECTED_SIZE_FACTOR, HIGHLIGHT_COL, state_dic_temp,
-                df, brush_radius_px or 0.0
-            )
-        elif selection_mode == "lasso" and prop == "selectedData" and data:
+        if selection_mode == "lasso" and prop == "selectedData" and data:
             touched = highlight_points_from_selectedData(
                 data, track_ids_highlighted,
                 point_size * SELECTED_SIZE_FACTOR, HIGHLIGHT_COL, state_dic_temp,
                 df, brush_radius_px or 0.0
             )
-        elif selection_mode == "click" and prop == "clickData" and data:
-            touched = [highlight_point(data, track_ids_highlighted,
+        elif selection_mode == "click" and prop == "clickData" and data and data.get("points"):
+            track_id = event_track(data["points"][0])
+            if track_id is None:
+                raise PreventUpdate
+            touched = [highlight_point({"points": [{"pointIndex": track_id}]}, track_ids_highlighted,
                                        point_size * SELECTED_SIZE_FACTOR, HIGHLIGHT_COL, state_dic_temp)]
         else:
             raise PreventUpdate
@@ -1289,6 +1539,12 @@ def update_plot(click_a, selected_a, hover_a, click_b, selected_b, hover_b,
     elif triggered_id == "remove_highlight":
         touched = list(track_ids_highlighted)
         remove_highlighted_point(track_ids_highlighted, state_dic_temp)
+
+    elif triggered_id == "cell_border":
+        cell_border = border_width if border_width is not None else cell_border
+        if not cells_active():
+            raise PreventUpdate
+        touched = list(range(df.shape[0]))
 
     elif triggered_id == "point_size":
         point_size = slider_size or point_size
@@ -1307,24 +1563,82 @@ def update_plot(click_a, selected_a, hover_a, click_b, selected_b, hover_b,
         views_ready = True
         rebuild = ("a", "b")
 
+    elif triggered_id == "display_mode":
+        rebuild = ("a", "b")
+        if shown.get("x") and shown.get("y"):
+            zoom = (shown["x"], shown["y"])
+
     elif triggered_id == "view_a":
         rebuild = ("a",)
 
     elif triggered_id == "view_b":
         rebuild = ("b",)
 
+    return render_views(views, touched, rebuild, dragmode, zoom)
+
+def render_views(views, touched, rebuild=(), dragmode=None, zoom=None):
+    """Figure updates for both views plus the selection count."""
     figures = [no_update, no_update]
     if views_ready:
         touched = sorted(set(touched))
         for i, view in enumerate(("a", "b")):
             if view in rebuild:
-                figures[i] = view_figure(views[view])
+                figures[i] = view_figure(views[view], zoom)
             elif touched or dragmode:
                 figures[i] = patch_view(views[view], touched, dragmode)
 
     n_selected = len(track_ids_highlighted)
     selection_text = f"{n_selected} cell{'s' if n_selected != 1 else ''} selected" if n_selected else ""
     return figures[0], figures[1], selection_text
+
+# Brush: hovering selects. Hover only reaches the server while Brush is on, and through its own
+# callback, so mouse movement can't make Dash drop the result of a click or lasso as outdated.
+app.clientside_callback(
+    """
+    function(hoverA, hoverB, mode) {
+        var ev = window.dash_clientside.callback_context.triggered[0];
+        var data = ev && ev.value;
+        if (mode !== "brush" || !data || !data.points || !data.points.length) {
+            return window.dash_clientside.no_update;
+        }
+        var p = data.points[0];
+        return {curveNumber: p.curveNumber, pointIndex: p.pointIndex, x: p.x, y: p.y, t: Date.now()};
+    }
+    """,
+    Output("brush_hover", "data"),
+    Input("graph_a", "hoverData"),
+    Input("graph_b", "hoverData"),
+    State("selection_mode", "data"),
+    prevent_initial_call=True,
+)
+
+@app.callback(
+    Output("graph_a", "figure", allow_duplicate=True),
+    Output("graph_b", "figure", allow_duplicate=True),
+    Output("selection_info", "children", allow_duplicate=True),
+    Input("brush_hover", "data"),
+    State("view_a", "value"),
+    State("view_b", "value"),
+    State("brush_radius_px", "value"),
+    prevent_initial_call=True,
+)
+def brush_select(hover, view_a, view_b, brush_radius_px):
+    global last_hover_ts
+    if df is None or not hover or selection_mode != "brush":
+        raise PreventUpdate
+    now = time.time()
+    if (now - last_hover_ts) < HOVER_THROTTLE_SEC:
+        raise PreventUpdate
+    track_id = event_track(hover)
+    if track_id is None:
+        raise PreventUpdate
+    last_hover_ts = now
+    touched = highlight_point_with_neighbors(
+        {"points": [{"pointIndex": track_id}]}, track_ids_highlighted,
+        point_size * SELECTED_SIZE_FACTOR, HIGHLIGHT_COL, state_dic_temp,
+        df, brush_radius_px or 0.0
+    )
+    return render_views({"a": view_a, "b": view_b}, touched)
 
 @app.callback(
     Output("save_info", "children"),
@@ -1563,15 +1877,46 @@ app.clientside_callback(
 
 app.clientside_callback(
     """
-    function(radius, size) {
-        return ["Brush size " + radius, "Point size " + size];
+    function(nClicks) {
+        var cells = (nClicks || 0) % 2 === 0;  // starts in the Cells view
+        // pass the current zoom along so the redrawn views keep it
+        var shown = {mode: cells ? "cells" : "points"};
+        var gd = document.querySelector("#graph_a .js-plotly-plot");
+        var fl = gd && gd._fullLayout;
+        if (fl && fl.xaxis && !fl.xaxis.autorange && !fl.yaxis.autorange) {
+            shown.x = fl.xaxis.range.slice();
+            shown.y = fl.yaxis.range.slice();
+        }
+        return [shown, cells ? "Show points" : "Show cells"];
+    }
+    """,
+    Output("display_mode", "data"),
+    Output("toggle_display", "children"),
+    Input("toggle_display", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+app.clientside_callback(
+    """
+    function(radius, size, border) {
+        return ["Brush size " + radius, "Point size " + size, "Cell border " + border];
     }
     """,
     Output("brush_radius_label", "children"),
     Output("point_size_label", "children"),
+    Output("cell_border_label", "children"),
     Input("brush_radius_px", "drag_value"),
     Input("point_size", "drag_value"),
+    Input("cell_border", "drag_value"),
 )
+
+@app.server.route("/ista/cell_lookup")
+def serve_cell_lookup():
+    """Per-pixel track_ids (int32, row-major) for the hover script in the Cells view."""
+    from flask import Response
+    if cell_lookup is None:
+        return Response(b"", mimetype="application/octet-stream")
+    return Response(cell_lookup["pixels"].astype("<i4").tobytes(), mimetype="application/octet-stream")
 
 if __name__ == '__main__':
     app.run(debug=True, port=8051)
