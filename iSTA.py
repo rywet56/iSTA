@@ -171,7 +171,7 @@ def tool_label(text, key):
 
 # ----------------------------
 def prepare_data(path):
-    adata = read_py_object(path)
+    adata = load_adata(path)
     cell_wall_image = adata.uns['spatial']['cell_wall_image']
     cell_segm_image = adata.uns['spatial']['staining_image_mask']
     adata.obs.reset_index(inplace=True, drop=True)
@@ -457,18 +457,51 @@ def save_data(adata, df, state_dic, cell_wall_image, cell_segm_image, out_path, 
     adata.uns['spatial']['staining_image_mask'] = cell_segm_image
     adata.uns["state_dic"] = state_dic
     adata.uns["drop_down_dic"] = drop_down_dic
-    save_py_object(adata, out_path)
+    if out_path.endswith(".pkl"):
+        with open(out_path, 'wb') as data_stream:
+            pickle.dump(adata, data_stream)
+    else:
+        write_ista_h5ad(adata, out_path)
 
-def save_py_object(py_obj, path):
-    with open(path, 'wb') as data_stream:
-        pickle.dump(py_obj, data_stream)
+# Annotations live in nested dicts keyed by track_id (int), which .h5ad cannot hold,
+# so they are stored as JSON text in uns and turned back into dicts on load.
+STATE_KEY = "ista_state_dic"
+DROP_DOWN_KEY = "ista_drop_down_dic"
+
+def to_json_value(obj):
+    return obj.item() if hasattr(obj, "item") else str(obj)
+
+def write_ista_h5ad(adata, path):
+    out = adata.copy()
+    state, drop_down = out.uns.pop("state_dic", {}), out.uns.pop("drop_down_dic", {})
+    out.uns[STATE_KEY] = json.dumps(state, default=to_json_value)
+    out.uns[DROP_DOWN_KEY] = json.dumps(drop_down, default=to_json_value)
+    out.obs_names = out.obs_names.astype(str)
+    for col in out.obs.columns:
+        if out.obs[col].dtype == object:  # mixed values (e.g. numbers and "") cannot be written
+            out.obs[col] = out.obs[col].astype(str)
+    out.write_h5ad(path)
+
+def load_adata(path):
+    """An iSTA .h5ad keeps its annotations; a raw Open-ST .h5ad is prepared for the app first.
+    Old .pkl files still load."""
+    if path.endswith(".pkl"):
+        return read_py_object(path)
+    adata = ad.read_h5ad(path)
+    if STATE_KEY in adata.uns:
+        state = json.loads(adata.uns.pop(STATE_KEY))
+        adata.uns["state_dic"] = {layer: {int(track_id): entry for track_id, entry in cells.items()}
+                                  for layer, cells in state.items()}
+        adata.uns["drop_down_dic"] = json.loads(adata.uns.pop(DROP_DOWN_KEY, "{}"))
+        return adata
+    return correct_openst(adata)
 
 R_EXPORT_SUFFIXES = ["_cell_wall_image.tif", "_staining_image_mask.tif",
                      "_cell_metadata.csv", "_gene_metadata.csv", "_count_mtx.hdf5"]
 
 def export_prefix(sample, filename):
     """The sample's main annotation file exports as <sample>_..., any other file as <file name>_..."""
-    stem = filename[:-len(".pkl")] if filename.endswith(".pkl") else filename
+    stem = os.path.splitext(filename)[0] if filename.endswith(DATA_EXTENSIONS) else filename
     if sample != ROOT_SAMPLE and stem == f"{sample}_stitched_segmented_corrected_anno":
         return sample
     return stem
@@ -492,28 +525,29 @@ def read_py_object(path):
     return py_obj
 
 NEW_FILE = "__new_file__"  # value of the "+ New file name" entry in the file dropdown
-ROOT_SAMPLE = "."  # pickle files directly in the working directory
+ROOT_SAMPLE = "."  # data files directly in the working directory
+DATA_EXTENSIONS = (".h5ad", ".pkl")  # .pkl: files saved by older versions of iSTA
 
-def list_pkl_files(folder):
+def list_data_files(folder):
     try:
         names = sorted(os.listdir(folder))
     except OSError:
         return []
-    return [n for n in names if n.endswith(".pkl") and not n.startswith(".")
+    return [n for n in names if n.endswith(DATA_EXTENSIONS) and not n.startswith(".")
             and os.path.isfile(os.path.join(folder, n))]
 
 def list_samples(directory):
-    """Subfolders of the working directory that hold pickle files (one per sample)."""
+    """Subfolders of the working directory that hold data files (one per sample)."""
     if not directory or not os.path.isdir(directory):
         return []
-    samples = [ROOT_SAMPLE] if list_pkl_files(directory) else []
+    samples = [ROOT_SAMPLE] if list_data_files(directory) else []
     try:
         entries = sorted(os.listdir(directory))
     except OSError:
         return samples
     for name in entries:
         full = os.path.join(directory, name)
-        if not name.startswith(".") and os.path.isdir(full) and list_pkl_files(full):
+        if not name.startswith(".") and os.path.isdir(full) and list_data_files(full):
             samples.append(name)
     return samples
 
@@ -524,14 +558,24 @@ def file_options(files):
     return [{"label": f, "value": f} for f in files] + [{"label": "+ New file name…", "value": NEW_FILE}]
 
 def default_file(files):
-    """Prefer the sample's main annotation file over copies or other pickles."""
-    for f in files:
-        if f.endswith("_stitched_segmented_corrected_anno.pkl"):
-            return f
-    return files[0] if files else None
+    """Prefer the sample's main annotation file (.h5ad before .pkl) over other files."""
+    for ext in DATA_EXTENSIONS:
+        for f in files:
+            if f.endswith("_stitched_segmented_corrected_anno" + ext):
+                return f
+    for ext in DATA_EXTENSIONS:
+        for f in files:
+            if f.endswith(ext):
+                return f
+    return None
 
-def correct_openst(path):
-    adata = sc.read_h5ad(path)
+def save_name(filename):
+    """Saving always writes .h5ad: a loaded .pkl is saved next to it as <name>.h5ad."""
+    return os.path.splitext(filename)[0] + ".h5ad" if filename.endswith(".pkl") else filename
+
+def correct_openst(adata):
+    """Raw Open-ST AnnData -> what the app expects: 16-bit images, image corners as anchor
+    points (they take the place of the background row 0) and y mirrored to match the image."""
     cell_wall_image = adata.uns['spatial']['cell_wall_image']
     cell_segm_image = adata.uns['spatial']['staining_image_mask']
     df = pd.DataFrame(adata.obsm['spatial'], columns=["y", "x"])
@@ -546,7 +590,7 @@ def correct_openst(path):
         [0, cell_wall_image.shape[1]]
     ])
     df = np.array(df)
-    df = np.concatenate((anchor_points, df))
+    df = np.concatenate((anchor_points, df[1:, :]))
     df = pd.DataFrame(df, columns=["y", "x"])
     df['y'] = (df['y'] - max(df['y'])) * (-1)
 
@@ -570,6 +614,19 @@ def highlight_point(click_data, track_ids_highlighted, highlight_size, color_val
     if track_id not in track_ids_highlighted:
         track_ids_highlighted.append(track_id)
     return track_id
+
+def unannotated_cells(layer_key):
+    """track_ids of real cells (not the image-corner anchors) without a label in layer_key."""
+    cells = state_dic.get(layer_key, state_dic["empty_anno_layer"])
+    real = df["cell_ID_mask"].to_numpy() > 0 if "cell_ID_mask" in df.columns else df["track_id"].to_numpy() >= 4
+    return [int(t) for t, is_cell in zip(df["track_id"], real) if is_cell and not cells[t]["annotated"]]
+
+def select_cells(track_ids):
+    for track_id in track_ids:
+        entry = state_dic_temp[track_id]
+        entry.update(visible=True, selected=True, col=HIGHLIGHT_COL, size=point_size * SELECTED_SIZE_FACTOR)
+        if track_id not in track_ids_highlighted:
+            track_ids_highlighted.append(track_id)
 
 def remove_highlighted_point(track_ids_highlighted, state_dic_temp):
     for track_id in track_ids_highlighted:
@@ -947,9 +1004,10 @@ app.index_string = """
                 "Backspace": "delete_annotation",   // the Mac "delete" key
                 "c": "select_click_mode",
                 "b": "select_brush_mode",
-                "l": "select_lasso_mode"
+                "l": "select_lasso_mode",
+                "u": "select_unannotated"
             };
-            // Hover: the point under the mouse grows 3x in both views and its label is shown above each view.
+            // Hover: the point under the mouse grows 1.2x in both views and its label is shown above each view.
             // Done on the SVG directly so it is instant and does not touch the figures held by Dash.
             var istaHovered = null;
             function istaGraphs() {
@@ -1028,7 +1086,7 @@ app.index_string = """
                 cv.width = Math.round(s.w * dpr); cv.height = Math.round(s.h * dpr);
                 var ctx = cv.getContext("2d");
                 ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-                var cx = tr.x[idx], cy = tr.y[idx], scale = 2, pad = 1;  // pad: outline width in data pixels
+                var cx = tr.x[idx], cy = tr.y[idx], scale = 1.2, pad = 1;  // pad: outline width in data pixels
                 function rect(k, grow) {
                     // pixel k covers x0+c .. x0+c+1 and y0-r-1 .. y0-r; grown, then scaled around (cx, cy)
                     var r = Math.floor(k / m.w), c = k - r * m.w;
@@ -1069,7 +1127,7 @@ app.index_string = """
                         if (p) {
                             var t = p.getAttribute("transform") || "";
                             p.dataset.istaT = t;
-                            p.setAttribute("transform", t + " scale(3)");
+                            p.setAttribute("transform", t + " scale(1.2)");
                         }
                     }
                     istaShowLabel(["a", "b"][i], gd, idx);
@@ -1165,12 +1223,12 @@ SELECTED_SIZE_FACTOR = 3
 HIGHLIGHT_COL = "#FFD700"  # golden
 last_hover_ts = 0.0
 
-working_directory = '/Users/manuelneumann/Library/CloudStorage/SeaDrive-ManuelNeumann(box.hu-berlin.de)/My Libraries/spatial_expression/old/For_Paper/Real_Data/Completed_Section_Annotations'
-default_sample = 'R3_S2'
+working_directory = '/Volumes/work_storg/hu_box_sync/Completed_Section_Annotations'
+default_sample = 'R2_S1'
 sample_list = list_samples(working_directory)
 if default_sample not in sample_list:
     default_sample = sample_list[0] if sample_list else None
-sample_files = list_pkl_files(os.path.join(working_directory, default_sample)) if default_sample else []
+sample_files = list_data_files(os.path.join(working_directory, default_sample)) if default_sample else []
 
 drop_down_dic = {"empty_anno_layer":["empty_annotation"]}
 df = None  # set by Import Data
@@ -1222,6 +1280,8 @@ app.layout = html.Div([
         html.Button(tool_label("Click", "C"), id='select_click_mode', n_clicks=0, className="ista-tool-btn", style=BTN_INACTIVE),
         html.Button(tool_label("Brush", "B"), id='select_brush_mode', n_clicks=0, className="ista-tool-btn", style=BTN_INACTIVE),
         html.Button(tool_label("Lasso", "L"), id='select_lasso_mode', n_clicks=0, className="ista-tool-btn", style=BTN_INACTIVE),
+        html.Button(tool_label("Unannotated", "U"), id='select_unannotated', n_clicks=0, className="ista-tool-btn",
+                    title="Select every cell without a label in the layer shown in view A"),
         html.Button(tool_label("Clear", "Esc"), id='remove_highlight', n_clicks=0, className="ista-tool-btn"),
         html.Button(tool_label("Delete", "Del"), id='delete_annotation', n_clicks=0, className="ista-tool-btn"),
         html.Span("Brush size 0", id="brush_radius_label", className="ista-tool-label"),
@@ -1377,13 +1437,13 @@ def update_file_dropdown(directory, sample, file_val, _n_submit, new_name, optio
         name = os.path.basename((new_name or "").strip())
         if not name:
             raise PreventUpdate
-        if not name.endswith(".pkl"):
-            name += ".pkl"
+        if not name.endswith(".h5ad"):
+            name = os.path.splitext(name)[0] + ".h5ad" if name.endswith(".pkl") else name + ".h5ad"
         files = [o["value"] for o in (options or []) if o["value"] != NEW_FILE]
         if name not in files:
             files.append(name)
         return file_options(files), name, {"display": "none"}, ""
-    files = list_pkl_files(os.path.join(directory, sample)) if directory and sample else []
+    files = list_data_files(os.path.join(directory, sample)) if directory and sample else []
     selected = file_val if file_val in files else default_file(files)
     return file_options(files), selected, {"display": "none"}, ""
 
@@ -1456,6 +1516,7 @@ def plot_loaded_data(_n_clicks, view_a, view_b):
     Input("point_size", "value"),
     Input("cell_border", "value"),
     Input("remove_highlight", "n_clicks"),
+    Input("select_unannotated", "n_clicks"),
     Input("cut_data_button", "n_clicks"),
     Input("rotate", "n_clicks"),
     Input("selection_mode", "data"),
@@ -1471,7 +1532,7 @@ def plot_loaded_data(_n_clicks, view_a, view_b):
 def update_plot(click_a, selected_a, click_b, selected_b,
                 view_a, view_b, data_rev,
                 slider_size, border_width,
-                rem_highlight,
+                rem_highlight, sel_unannotated,
                 redraw_signal, rotate_signal,
                 mode, shown, brush_radius_px,
                 xmin, xmax, ymin, ymax, rotation_angle
@@ -1539,6 +1600,14 @@ def update_plot(click_a, selected_a, click_b, selected_b,
     elif triggered_id == "remove_highlight":
         touched = list(track_ids_highlighted)
         remove_highlighted_point(track_ids_highlighted, state_dic_temp)
+
+    elif triggered_id == "select_unannotated":
+        # replaces the selection with every real cell that has no label in view A's layer
+        touched = list(track_ids_highlighted)
+        remove_highlighted_point(track_ids_highlighted, state_dic_temp)
+        new_ids = unannotated_cells(view_a)
+        select_cells(new_ids)
+        touched = sorted(set(touched) | set(new_ids))
 
     elif triggered_id == "cell_border":
         cell_border = border_width if border_width is not None else cell_border
@@ -1659,6 +1728,8 @@ def save_sample(_n_clicks, working_directory_val, sample, filename):
         return "Nothing to save: import a sample first."
     if not path:
         return "Choose a file name to save to."
+    filename = save_name(filename)
+    path = save_name(path)
     save_data(adata, df, state_dic, cell_wall_image, cell_segm_image, path, drop_down_dic)
     exported = export_for_r(adata, os.path.dirname(path), export_prefix(sample, filename))
     return html.Span(f"Saved {filename} and exported {exported[0].rsplit('_cell_wall', 1)[0]}_* for R "

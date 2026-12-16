@@ -42,4 +42,6 @@ Then open [http://127.0.0.1:8051/](http://127.0.0.1:8051/) in your browser.
 ### Working directory
 The repository folder is where the app code lives. Your data can sit somewhere else.
 
-In the app, under **Read-write data**, set **Working directory** to the folder that holds your section `.pkl` files. The file list underneath shows the `.pkl` files in that folder and in one level of subfolders. Choose a file, press **Import Data** to load it, then **Plot Data** to draw it.
+In the app, under **Read-write data**, set **Working directory** to the folder that holds your section `.h5ad` files. The file list underneath shows the `.h5ad` files (and `.pkl` files from older versions of iSTA) in that folder and in one level of subfolders. Choose a file, press **Import Data** to load it, then **Plot Data** to draw it.
+
+A raw Open-ST `.h5ad` is read directly; no conversion to a pickle is needed. Saving writes an `.h5ad` that keeps your annotations. A loaded `.pkl` is saved next to it as `<name>.h5ad`.
