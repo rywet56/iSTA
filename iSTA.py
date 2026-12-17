@@ -198,44 +198,6 @@ def prepare_data(path):
     state_dic_temp = dc(state_dic["empty_anno_layer"])
     return cell_wall_image, cell_segm_image, df, adata, state_dic, drop_down_dic, state_dic_temp
 
-def migrate_flower_ids():
-    """Rename old Flower IDs to the new scheme: stem -> Stem, IM stays, every other old ID gets
-    its own unused FM_<n>. Returns {old: new} for the renamed IDs."""
-    layer_key = "flower_id"
-    if layer_key not in state_dic:
-        return {}
-    allowed = set(ANNO_LAYERS[layer_key]["values"])
-    in_use = []
-    for entry in state_dic[layer_key].values():
-        if entry["annotated"] and entry["anno_val"] not in in_use:
-            in_use.append(entry["anno_val"])
-    mapping = {}
-    taken = {value for value in in_use if value in allowed}
-    n = 1
-    for value in in_use:
-        if value in allowed:
-            continue
-        if value.lower() == "stem":
-            mapping[value] = "Stem"
-            continue
-        while f"FM_{n}" in taken:
-            n += 1
-        mapping[value] = f"FM_{n}"
-        taken.add(mapping[value])
-    if not mapping:
-        return {}
-    for entry in state_dic[layer_key].values():
-        if entry["annotated"] and entry["anno_val"] in mapping:
-            entry["anno_val"] = mapping[entry["anno_val"]]
-    if "pname_" + layer_key in df.columns:
-        df["pname_" + layer_key] = df["pname_" + layer_key].replace(mapping)
-    # keep only IDs that cells actually carry, so stale old names are not saved again
-    drop_down_dic[layer_key] = [mapping.get(value, value) for value in in_use]
-    for new in mapping.values():
-        if new not in ANNO_LAYERS[layer_key]["values"]:
-            ANNO_LAYERS[layer_key]["values"].append(new)  # more than FM_8 needed
-    return mapping
-
 def sync_registry_from_data():
     """Add the layers/labels of a loaded sample to the boxes and take over their colors."""
     label_colors.clear()
@@ -1474,9 +1436,6 @@ def import_sample(_n_clicks, working_directory_val, sample, filename):
     cell_wall_image, cell_segm_image, df, adata, state_dic, drop_down_dic, state_dic_temp = prepare_data(path)
     track_ids_highlighted.clear()
     views_ready = False
-    renamed = migrate_flower_ids()
-    if renamed:
-        print("Renamed Flower IDs:", ", ".join(f"{old} -> {new}" for old, new in renamed.items()))
     sync_registry_from_data()
     return time.time()
 
