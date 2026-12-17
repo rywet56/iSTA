@@ -489,6 +489,7 @@ def read_py_object(path):
 NEW_FILE = "__new_file__"  # value of the "+ New file name" entry in the file dropdown
 ROOT_SAMPLE = "."  # data files directly in the working directory
 DATA_EXTENSIONS = (".h5ad", ".pkl")  # .pkl: files saved by older versions of iSTA
+HIDDEN_FOLDERS = ("old_pkl_files", "backup")  # not samples: left out of the sample list
 
 def list_data_files(folder):
     try:
@@ -509,7 +510,9 @@ def list_samples(directory):
         return samples
     for name in entries:
         full = os.path.join(directory, name)
-        if not name.startswith(".") and os.path.isdir(full) and list_data_files(full):
+        if name.startswith(".") or name in HIDDEN_FOLDERS:
+            continue
+        if os.path.isdir(full) and list_data_files(full):
             samples.append(name)
     return samples
 
